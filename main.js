@@ -62,9 +62,7 @@ function processImage(imageUrl) {
 
         const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const data = imageData.data;
-        const originalData = new Uint8ClampedArray(data); // Create a copy for source pixels
-
-        // Get the color of the center pixel as the target "pink"
+        
         const centerX = Math.floor(canvas.width / 2);
         const centerY = Math.floor(canvas.height / 2);
         const centerIndex = (centerY * canvas.width + centerX) * 4;
@@ -74,35 +72,96 @@ function processImage(imageUrl) {
             b: data[centerIndex + 2]
         };
 
-        const colorThreshold = 80; // How similar colors can be to be replaced
+        const colorThreshold = 80;
 
-        const pinkPixels = [];
-        for (let i = 0; i < data.length; i += 4) {
-            const currentColor = { r: data[i], g: data[i+1], b: data[i+2] };
-            const distance = colorDistance(currentColor, targetColor);
-            if (distance < colorThreshold) {
-                pinkPixels.push(i);
-            }
-        }
+        const isPink = (i) => {
+            const c = { r: data[i], g: data[i+1], b: data[i+2] };
+            return colorDistance(c, targetColor) < colorThreshold;
+        };
+        
+        // Find all pink pixels that are part of the main screen using flood fill
+        const screenPixels = new Set();
+        const q = [centerIndex];
+        screenPixels.add(centerIndex);
 
-        for (const i of pinkPixels) {
+        while (q.length > 0) {
+            const i = q.shift();
             const x = (i / 4) % canvas.width;
             const y = Math.floor((i / 4) / canvas.width);
-            
-            const neighborColor = findNonPinkNeighbor(x, y, originalData, canvas.width, canvas.height, targetColor, colorThreshold);
 
-            if (neighborColor) {
+            const neighbors = [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]];
+            for (const [nx, ny] of neighbors) {
+                if (nx >= 0 && nx < canvas.width && ny >= 0 && ny < canvas.height) {
+                    const nIndex = (ny * canvas.width + nx) * 4;
+                    if (!screenPixels.has(nIndex) && isPink(nIndex)) {
+                        screenPixels.add(nIndex);
+                        q.push(nIndex);
+                    }
+                }
+            }
+        }
+        
+        const screenBorderPixels = new Set();
+        // Identify screen border pixels
+        for (const i of screenPixels) {
+            const x = (i / 4) % canvas.width;
+            const y = Math.floor((i / 4) / canvas.width);
+            const neighbors = [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]];
+            let isBorder = false;
+            for (const [nx, ny] of neighbors) {
+                 if (nx >= 0 && nx < canvas.width && ny >= 0 && ny < canvas.height) {
+                    const nIndex = (ny * canvas.width + nx) * 4;
+                    if (!screenPixels.has(nIndex)) {
+                        isBorder = true;
+                        break;
+                    }
+                }
+            }
+            if(isBorder) screenBorderPixels.add(i);
+        }
+
+        const originalData = new Uint8ClampedArray(data); // Copy for sampling non-pink neighbors
+
+        // First pass: Replace border pixels with average of non-pink neighbors
+        for (const i of screenBorderPixels) {
+            const x = (i / 4) % canvas.width;
+            const y = Math.floor((i / 4) / canvas.width);
+            const avgColor = getAverageNeighborColor(x, y, originalData, canvas.width, canvas.height, (idx) => !screenPixels.has(idx));
+            if (avgColor) {
+                data[i] = avgColor.r;
+                data[i + 1] = avgColor.g;
+                data[i + 2] = avgColor.b;
+                data[i + 3] = avgColor.a;
+            } else { // Fallback for isolated pixels
+                data[i] = data[i+1] = data[i+2] = 0;
+            }
+        }
+        
+        // Second pass: Fill the interior of the screen
+        for (const i of screenPixels) {
+            if (screenBorderPixels.has(i)) continue; // Skip already-colored border
+             const x = (i / 4) % canvas.width;
+             const y = Math.floor((i / 4) / canvas.width);
+             // Use original data for sampling to avoid cascading changes
+             const neighborColor = findNonPinkNeighbor(x, y, originalData, canvas.width, canvas.height, (idx) => screenPixels.has(idx));
+             if (neighborColor) {
                 data[i] = neighborColor.r;
-                data[i + 1] = neighborColor.g;
-                data[i + 2] = neighborColor.b;
-                data[i + 3] = neighborColor.a;
-            } else {
-                // Fallback for isolated pink pixels (e.g., turn black)
+                data[i+1] = neighborColor.g;
+                data[i+2] = neighborColor.b;
+             } else {
+                 data[i] = data[i+1] = data[i+2] = 0; // Black fallback
+             }
+        }
+
+        // Third pass: Clean up any other pink pixels (artifacts)
+        for (let i = 0; i < data.length; i += 4) {
+            if (!screenPixels.has(i) && isPink(i)) {
                 data[i] = 0;
                 data[i + 1] = 0;
                 data[i + 2] = 0;
             }
         }
+
 
         ctx.putImageData(imageData, 0, 0);
         
@@ -115,28 +174,68 @@ function processImage(imageUrl) {
     img.src = imageUrl;
 }
 
-function findNonPinkNeighbor(x, y, sourceData, width, height, targetColor, threshold) {
+function findNonPinkNeighbor(x, y, sourceData, width, height, isPinkPixel) {
+    // Check cardinal directions first, then diagonals
     const neighbors = [
-        [x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1], // Cardinal
-        [x - 1, y - 1], [x + 1, y - 1], [x - 1, y + 1], [x + 1, y + 1] // Diagonal
+        [x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1],
+        [x - 1, y - 1], [x + 1, y - 1], [x - 1, y + 1], [x + 1, y + 1]
     ];
 
     for (const [nx, ny] of neighbors) {
         if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
             const nIndex = (ny * width + nx) * 4;
-            const nColor = {
-                r: sourceData[nIndex],
-                g: sourceData[nIndex + 1],
-                b: sourceData[nIndex + 2]
-            };
-
-            if (colorDistance(nColor, targetColor) >= threshold) {
-                return { ...nColor, a: sourceData[nIndex + 3] };
+            if (!isPinkPixel(nIndex)) {
+                return {
+                    r: sourceData[nIndex],
+                    g: sourceData[nIndex + 1],
+                    b: sourceData[nIndex + 2],
+                    a: sourceData[nIndex + 3]
+                };
             }
         }
     }
     return null; // No non-pink neighbor found
 }
+
+function getAverageNeighborColor(x, y, sourceData, width, height, isNonPinkPixel) {
+    const nonPinkNeighbors = [];
+    const neighbors = [
+        [x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1],
+        [x - 1, y - 1], [x + 1, y - 1], [x - 1, y + 1], [x + 1, y + 1]
+    ];
+
+    for (const [nx, ny] of neighbors) {
+        if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+            const nIndex = (ny * width + nx) * 4;
+            if (isNonPinkPixel(nIndex)) {
+                nonPinkNeighbors.push({
+                    r: sourceData[nIndex],
+                    g: sourceData[nIndex + 1],
+                    b: sourceData[nIndex + 2],
+                    a: sourceData[nIndex + 3]
+                });
+            }
+        }
+    }
+
+    if (nonPinkNeighbors.length === 0) return null;
+
+    const total = nonPinkNeighbors.reduce((acc, c) => {
+        acc.r += c.r;
+        acc.g += c.g;
+        acc.b += c.b;
+        acc.a += c.a;
+        return acc;
+    }, { r: 0, g: 0, b: 0, a: 0 });
+    
+    return {
+        r: Math.round(total.r / nonPinkNeighbors.length),
+        g: Math.round(total.g / nonPinkNeighbors.length),
+        b: Math.round(total.b / nonPinkNeighbors.length),
+        a: Math.round(total.a / nonPinkNeighbors.length)
+    };
+}
+
 
 function colorDistance(c1, c2) {
     const rmean = (c1.r + c2.r) / 2;
